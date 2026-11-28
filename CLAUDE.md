@@ -4,53 +4,62 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is **SubDomainScout** — a passive subdomain reconnaissance web app. It discovers subdomains using passive OSINT sources and semi-active techniques (DNS brute-force, lightweight port scanning), then enriches each with IP/ASN/SSL/HTTP data. The primary codebase lives in the `webapp/` directory (which has its own git repo).
+**SubDomainScout** — a subdomain reconnaissance web app and CLI. It discovers subdomains from passive OSINT sources and active techniques (DNS brute-force, AXFR, NSEC walk), then enriches each host with IP/ASN, HTTP, TLS, port and takeover evidence. It is **not** passive-only: it sends traffic to the target.
+
+All code lives at the repository root; there is no `webapp/` directory.
 
 ## Build & Run
 
 ```bash
-# Activate venv (from repo root)
-source .venv/Scripts/activate   # Windows Git Bash
+source .venv/Scripts/activate       # Windows Git Bash
+pip install -r requirements.txt
 
-# Install dependencies
-pip install -r webapp/requirements.txt
+python main.py                      # dev server → http://localhost:8000
+python cli.py example.com --profile fast --output report.html
 
-# Run dev server (hot-reload)
-cd webapp && python main.py
-# → http://localhost:8000
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -t . -v
 
-# Docker
-cd webapp && docker build -t scanner . && docker run -p 8000:8000 scanner
+docker build -t scanner . && docker run -p 8000:8000 scanner
 ```
 
-Environment variables: `SHODAN_API_KEY` (optional), config fields can be overridden via uppercase env vars (e.g. `MAX_WORKERS=64`). A `.env` file is loaded automatically.
+Configuration comes from `Config` fields as uppercase environment variables, a JSON file via `SCANNER_CONFIG`/`--config`, or `.env` (loaded automatically). Values are type-checked and validated at startup — an invalid value raises rather than being ignored.
 
 ## Architecture
 
-The webapp follows a streaming pipeline pattern — scans run in a background thread, emit structured events into a `queue.Queue`, and the FastAPI server streams them to the browser via SSE.
+One scheduler serves both the API and the CLI. Discovery, DNS resolution and enrichment overlap against bounded queues; results are versioned and patched incrementally rather than emitted once at the end.
 
-**Key modules (all in `webapp/`):**
+```
+sources ─┐
+         ├─► candidate queue ─► DNS evidence ─┬─► host work (HTTP/TLS/takeover) ─┐
+zone ────┘       (bounded)                    └─► unique-IP work (info/PTR/       ├─► versioned results ─► SSE
+                                                  Shodan/TCP/nmap batches) ───────┘
+```
 
-- **main.py** — FastAPI app. Three routes: `GET /` (serves SPA), `POST /api/scan` (starts scan, returns `scan_id`), `GET /api/stream/{scan_id}` (SSE event stream). Scans run in daemon threads.
-- **scanner.py** — Orchestrates the scan phases (WHOIS → DNS → Passive sources → Brute-force → Permutations → Resolve → Enrich). Uses `ThreadPoolExecutor` for concurrency. Reads from `Config` and emits events via `ScanContext`.
-- **subdomain_enum.py** (~2100 lines) — All recon logic: DNS enumeration, crt.sh/HackerTarget/Wayback fetching, WHOIS, HTTP probing, SSL inspection, nmap port scanning, subdomain takeover detection, Cloudflare detection, permutation generation. Also has a standalone CLI mode (`if __name__ == "__main__"`).
-- **config.py** — `Config` dataclass with JSON file + env var loading. Controls thread pools, rate limits, timeouts, feature toggles (wayback, permutations, nmap, tech fingerprinting).
-- **context.py** — `ScanContext`: thread-safe event emitter, progress tracking, cancellation via `threading.Event`.
-- **utils.py** — Token-bucket DNS rate limiter (`TokenBucket`), retry decorator with exponential backoff.
-- **output.py** — `OutputFormatter`: JSON/NDJSON/CSV export.
-- **static/index.html** — Single-file SPA (vanilla HTML/CSS/JS) that consumes the SSE stream and renders results.
+**Modules**
 
-**Scan phases (in order):** WHOIS → DNS (NS, MX, TXT, SRV, AXFR zone transfer) → Passive (crt.sh, HackerTarget, Wayback) → Brute-force (common subdomains list) → Smart permutations → Resolve unresolved → Enrich (IP info, HTTP probe, SSL, rDNS, nmap, Shodan, takeover check).
+- **main.py** — FastAPI: `GET /`, `GET /healthz`, `POST /api/scan`, `POST /api/scan/{id}/cancel`, `GET /api/scan/{id}`, `GET /api/scan/{id}/export`, `GET /api/stream/{id}`. Bounded admission (`max_active_scans`), per-scan ownership cookie, optional `X-API-Key`, replayable SSE with heartbeats. Refuses to start unless `WEB_CONCURRENCY` is 1: job state is process-local.
+- **scanner.py** — `run_scan`: the single scheduler. Bounded submission windows, per-stage deadlines, incremental `publish()` per host, unique-IP work map, batched nmap, terminal status of `complete`/`partial`/`cancelled`/`error`.
+- **recon.py** — network adapters: passive sources, AXFR/NSEC, RDAP, TLS, ports, Shodan, takeover. No scheduling, no formatting.
+- **network.py** — HTTP client: capped streamed bodies, single decode, per-hop address validation, connections pinned to the validated IP, socket watchdog enforcing deadlines and cancellation.
+- **runtime.py** — cancellation/deadline context (contextvars), `ContextExecutor`, single-flight `TTLCache`, shared rate-limited resolver, domain and address policy.
+- **config.py** — typed `Config` dataclass, env/JSON loading, validation, `fast`/`balanced`/`deep` profiles, `public_dict()` that omits secrets.
+- **context.py** — `ScanContext`: thread-safe results, bounded replayable event history, snapshot/`since(seq)`, cancellation, metrics.
+- **subdomain_enum.py** — pure helpers: candidate generation (suffix + Markov), built-in wordlist, tech/takeover fingerprints, nmap XML parsing, zone-record report (MX/NS/TXT/SOA/DMARC/SPF). Its `main()` delegates to `cli.py`.
+- **output.py** — `OutputFormatter`: JSON/NDJSON/CSV/HTML/TXT, shared by API, CLI and browser downloads.
+- **cli.py** — argparse presentation over the same engine.
+- **static/index.html** + **static/app.js** — SPA consuming the SSE stream; rows are patched per event version and batched per animation frame.
 
-**Event types on SSE stream:** `phase`, `status`, `warning`, `whois`, `dns`, `subdomain`, `progress`, `enriched`, `error`, `done`.
+**SSE event types:** `config`, `phase`, `progress`, `subdomain`, `enriched`, `dns`, `whois`, `warning`, `snapshot`, `done`. Every emitted type must be handled in `app.js` — `FrontendTests.test_every_emitted_event_type_is_handled` enforces this.
 
-There is also a standalone version of the enumerator at `subdomain_enum.py` (repo root, ~1065 lines) — this is the original CLI-only script before the web app was built.
+## Conventions
+
+- Network calls go through `network.get` / `recon`, never `requests` directly: only that path enforces body caps, deadlines and address policy.
+- Anything that can block must call `runtime.check()` (or use `runtime.pause`/`slot`) so cancellation and deadlines propagate.
+- Per-IP work belongs in the unique-IP map in `scanner.add_host`; per-host work (HTTP, TLS, CNAME) stays host-scoped.
+- Results are patched, not replaced: bump `version` and re-`publish()` rather than waiting for a stage to finish.
+- Tests must not touch the public internet; use the local HTTP fixture or patch `recon`/`runtime` entry points.
 
 ## Deployment
 
-Deployed via Docker on Railway. Pushes to `main` in `webapp/` trigger automatic redeploy. The Dockerfile installs `nmap` in the container for port scanning.
-
-## Other directories
-
-- `abe/resume/` — Resume/CV generation scripts (unrelated to scanner)
-- `recon/` — Separate recon tooling directory
+Docker image (installs `nmap`, non-root, `/healthz`). `fly.toml` is checked in; the image also runs on Railway or any container host. One process only until job state moves to shared storage.

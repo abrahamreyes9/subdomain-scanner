@@ -1,154 +1,229 @@
 # Subdomain Scanner
 
-A passive reconnaissance tool that gives you an attacker's view of your external attack surface — without running a single scan.
+An attacker's view of your external attack surface: discover every subdomain of a domain, then enrich each one with hosting, service, certificate, port and takeover evidence — streamed to the browser as results arrive.
 
 ## Why I Built This
 
-Traditional attack surface tools are either expensive enterprise platforms, require active scanning (which triggers alerts and firewalls), or take days to set up. I wanted something I could point at any domain and instantly see what an attacker sees — all subdomains, what's running on them, who hosts them, and how they're configured — using only passive, publicly available data sources.
+Traditional attack surface tools are either expensive enterprise platforms or take days to set up. I wanted something I could point at a domain and immediately see what an attacker sees: all subdomains, what's running on them, who hosts them, and how they're configured.
 
 The goal: **know your attack surface before an attacker does.**
 
-Since the initial build, the scope has grown beyond pure discovery. The tool now evaluates subdomain takeover exposure, email authentication posture, certificate expiry risk, and what adversaries already see in Shodan — turning it from a recon script into a lightweight attack surface management tool.
+Since the initial build, the scope has grown beyond discovery. The tool evaluates subdomain takeover exposure, email authentication posture, certificate expiry risk, and what adversaries already see in Shodan.
+
+> **This tool sends traffic to the target.** Passive OSINT sources do most of the discovery, but the scanner also brute-forces DNS names, attempts zone transfers, requests HTTP/HTTPS pages, opens TCP connections, reads TLS certificates and runs nmap. Use it only against domains you own or are explicitly authorised to assess. A reduced-contact run is described under [Profiles](#profiles), but no profile is passive-only.
 
 ---
 
 ## What It Does
 
-The scanner combines multiple passive intelligence sources and semi-active techniques to discover and enrich every subdomain associated with a target domain, then surfaces the security-relevant findings that matter.
+Discovery, resolution and enrichment run concurrently against a bounded work queue. A host appears in the UI as soon as its DNS evidence exists, and its row is patched in place as ports, certificates, HTTP responses and IP intelligence arrive — a slow source or a long nmap batch never holds back finished results.
 
 ### Discovery Sources
 
 | Source | What it finds |
 |---|---|
 | **Certificate Transparency (crt.sh)** | Every subdomain that has ever had a TLS certificate issued — historical records expose decommissioned and staging assets attackers still target |
-| **AlienVault OTX** | Passive DNS from a global threat-intelligence feed; surfaces subdomains seen in malware campaigns and historical lookups |
+| **AlienVault OTX** | Passive DNS from a global threat-intelligence feed |
 | **HackerTarget** | Passive DNS dataset aggregated from public sources |
 | **Wayback Machine (CDX API)** | URLs crawled by the Internet Archive — often exposes forgotten admin panels and dev endpoints no longer linked anywhere |
-| **DNS Zone Transfer (AXFR)** | Full zone dump if a nameserver is misconfigured — a critical misconfiguration finding in its own right |
-| **DNSSEC NSEC Walk** | Enumerates all signed zone labels when DNSSEC is enabled but NSEC3 opt-out is not configured — turns the cryptographic infrastructure itself into a discovery vector |
-| **DNS Records (NS / MX / TXT / SRV)** | 19 SRV service types (LDAP, Kerberos, SMTP, SIP, XMPP, etc.) plus NS, MX, and SPF `include:` references — each record type can point to additional in-scope infrastructure |
-| **Brute-force** | 239 common subdomain prefixes across 14 categories (web, API, DevOps, databases, security appliances, monitoring, e-commerce, support) resolved against live DNS |
-| **Smart Permutations** | Generates variants from already-discovered prefixes using high-value suffix combinations (dev, prod, staging, api, admin) and a Markov chain character model trained on the target's own naming patterns — finds neighbour subdomains not present in any public dataset |
+| **DNS Zone Transfer (AXFR)** | Full zone dump if a nameserver is misconfigured — a critical finding in its own right |
+| **DNSSEC NSEC Walk** | Enumerates signed zone labels when DNSSEC is enabled without NSEC3 |
+| **DNS Records (NS / MX / TXT / SRV)** | 20 SRV service types (LDAP, Kerberos, SMTP, SIP, XMPP, …) plus NS, MX and SPF `include:` targets |
+| **Brute-force** | 338 common prefixes across 14 categories (web, API, DevOps, databases, security appliances, monitoring, e-commerce, support), resolved against live DNS |
+| **Smart Permutations** | Variants of already-discovered prefixes using high/low-value suffixes plus a seeded Markov character model trained on the target's own naming patterns |
+
+Discovery is bounded: `max_candidates` caps the candidate set, `max_permutations` and `max_markov_candidates` cap generation, and every source runs under `source_timeout`. A source that fails or times out marks the scan **partial** and names itself in the activity log rather than failing the run.
 
 ### Enrichment
 
-Once subdomains are discovered, each one is enriched across several dimensions.
+**Host intelligence**
+- Every A and AAAA address (not just the first), full CNAME chain, reverse DNS
+- ASN, organisation, CIDR and country via ipinfo.io
 
-**Host Intelligence**
-- IP address and Reverse DNS
-- ASN, Organisation, CIDR, Country via ipinfo.io (LRU-cached to minimise API calls)
-- Cloudflare CDN detection against 15 Cloudflare CIDR ranges — relevant because Cloudflare-fronted hosts expose no real origin IP and sit behind a WAF
+**Service and HTTP probing**
+- HTTPS:443, HTTP:80, HTTP:8080 — status, server header, page title, redirect chain and final URL
+- Technology fingerprinting across 28 patterns (server and framework headers, page-body signals), matched case-insensitively
+- Response bodies are streamed with a byte cap (`max_body_bytes`, 64 KiB by default) and decoded once; truncation is recorded on the result
 
-**Service & HTTP Probing**
-- HTTPS:443, HTTP:80, HTTP:8080 — status code, server header, page title, redirect chain with final resolved URL
-- Tech fingerprinting across 21 patterns: server headers (Apache, nginx, IIS), framework headers (X-Powered-By, CF-Ray, X-Azure-Ref), and page body signals (React, Angular, WordPress, Shopify, Drupal, jQuery, AWS SDK, Azure)
+**TLS certificates**
+- Common Name, organisation, SANs, expiry date and days remaining
+- The certificate is parsed independently of trust validation, so **expired and untrusted certificates are still reported** instead of disappearing
+- Severity tiers: CRITICAL (expired or ≤7 days), HIGH (≤30), MEDIUM (≤90), LOW (≤180)
 
-**SSL / Certificate Analysis**
-- Common Name, Organisation, SANs, expiry date and days remaining
-- Severity-tiered expiry alerts: CRITICAL (expired or ≤7 days), HIGH (≤30 days), MEDIUM (≤90 days), LOW (≤180 days)
+**Ports**
+- nmap TCP connect (`-sT`, no root), `--top-ports N`, `-T4`, `-n`, XML parsed per host, batched over unique IPs
+- Socket fallback when nmap is absent (22-port list, capped by `nmap_top_ports`)
+- Active ports (this scan) and historical Shodan ports are reported as separate fields, never merged
 
-Expired and near-expiry certificates are a common source of outages and a trivial impersonation vector — an attacker who knows a cert is about to expire can time a phishing campaign around the confusion it causes.
+**Accessibility verification**
+- Derived from checks that actually ran: HTTP/HTTPS responses, TCP connects, open nmap ports, optional ICMP, DNS evidence
+- Each host is **Confirmed Online** (something answered) or **Detected** (DNS resolves, nothing answered)
 
-**Port Scanning**
-- nmap with TCP connect mode (`-sT`, no root required), `--top-ports N`, `-T4`, full XML output parsing
-- Socket-based fallback when nmap is unavailable, scanning 21 ports: FTP (21), SSH (22), Telnet (23), SMTP (25), DNS (53), HTTP (80), POP3 (110), IMAP (143), HTTPS (443), SMB (445), MSSQL (1433), MySQL (3306), RDP (3389), PostgreSQL (5432), VNC (5900), Redis (6379), Elasticsearch (9200), MongoDB (27017), HTTP-alt (8080/8443)
+**Subdomain takeover**
+- Full CNAME chains matched on DNS-label boundaries against 32 fingerprints covering 27 services
+- Findings are labelled by evidence: `dangling_cname` (no terminal address) or `provider_error_page` (fingerprint seen in the fetched body). Both are reported as *suspected*, never as verified claimability
+- Hosts with no A record are still checked, which is where dangling CNAMEs actually live
 
-Exposed management ports are direct attack paths. RDP, MySQL, Redis, and MongoDB regularly appear on public-facing hosts because infrastructure migrates and firewall rules don't always follow. This makes the actual internet-facing perimeter visible, not just what the architecture diagram says it should be.
+**Shodan**
+- Free InternetDB (no key): open ports, CPEs, hostnames, tags, CVE identifiers per IP
+- Optional API key: org, OS, hostnames, tags, vulns, merged field-by-field into the InternetDB record
 
-**Accessibility Verification**
-- Multi-method: ICMP ping, HTTP/HTTPS request, TCP connect to ports 80/443/8080/8443/22, OS-level DNS cross-check
-- Each host is classified as **Confirmed Online** (at least one method succeeded) or **Detected (Unverified)** (DNS resolves, no service responded)
-
-This matters for prioritisation — a host that resolves to an IP but has no reachable service is a different risk profile than one actively serving HTTP traffic.
-
-**Subdomain Takeover Detection**
-- Resolves full CNAME chains and checks HTTP response bodies against fingerprints for 24 services: GitHub Pages, Heroku, AWS S3, Azure (3 variants), Fastly, Zendesk, Netlify, Vercel, ReadTheDocs, Surge, Bitbucket, Ghost, Tumblr, WordPress, UserVoice, Freshdesk, Unbounce, Statuspage, FeedPress, HelpScout, CampaignMonitor, Pingdom, Cargo, Strikingly
-
-A dangling CNAME — a DNS record pointing to a cloud or SaaS resource that has since been deprovisioned — allows an attacker to register the backing service and serve arbitrary content from your domain. It is one of the highest-impact, lowest-effort attacks on external infrastructure. Detected takeover risks are surfaced as a prominent warning in the UI.
-
-**Shodan Integration**
-- **Free (no key required):** Shodan InternetDB — open ports, CPEs, hostnames, tags, and known CVE identifiers per IP
-- **Shodan API (optional key):** org, OS, full historical port data
-
-Shodan has already indexed your infrastructure. This pulls exactly what an attacker sees in Shodan before they send a single packet toward your network.
+IP-only work (metadata, reverse DNS, Shodan, ports) is scheduled **once per unique IP** and shared by every hostname on it. Concurrent misses are coalesced by a single-flight TTL cache, so eight hostnames on one IP produce one HTTP request, and a transient failure is never cached as a result.
 
 ---
 
 ## DNS Intelligence
 
-Beyond subdomain discovery, the tool performs a full DNS audit of the target zone.
+- **MX** — mail hosts with preference, IP, rDNS, ASN, CIDR, country
+- **NS** — authoritative nameservers with the same enrichment plus an SSH banner grab
+- **SRV** — 20 service types queried in parallel
+- **TXT** — SPF includes, DKIM selectors and verification tokens for 62 recognised vendors
+- **SOA** — primary NS, hostmaster, serial, refresh/retry/expire
+- **SPF** — policy strength (`+all` … `-all`), authorised ranges and includes, risk-scored
+- **DMARC** — policy mode, RUA, percentage, risk-scored. A missing or `p=none` record means spoofed mail passes authentication in most clients
 
-- **MX Records** — mail exchange hosts with preference value, IP, rDNS, ASN, CIDR, Country
-- **NS Records** — authoritative nameservers with full IP enrichment and SSH banner grab
-- **SRV Records** — 19 service types including LDAP, Kerberos, SIP, XMPP, SMTP, IMAP
-- **TXT Records** — SPF includes, DKIM selectors, domain verification tokens, and third-party integration identifiers (40+ recognised vendors)
-- **SOA Record** — zone authority (primary NS, hostmaster), serial number, refresh/retry/expire intervals
-
-**Email Security Analysis**
-
-- **SPF** — policy strength (`+all`, `~all`, `-all`, `?all`), authorised IP4/IP6 ranges, and all `include:` references, risk-scored from CRITICAL to SECURE. A permissive `+all` or missing SPF record means any host on the internet can send mail as your domain.
-- **DMARC** — policy mode (none / quarantine / reject), SP tag, alignment mode, RUA reporting address — risk-scored. A `p=none` DMARC record (or no DMARC at all) means phishing emails that spoof your domain pass authentication checks in most mail clients. This is one of the most common vectors for business email compromise.
-
----
-
-## Outputs
-
-| Export | Contents |
-|---|---|
-| **Full Report (.txt)** | Human-readable report with all enriched data, DNS records, email security posture, and service info |
-| **HTML Report** | Interactive version of the full report with sortable tables viewable in any browser |
-| **ASM Import (.txt)** | `IP \| Domain` list for direct import into Qualys, Tenable, or Rapid7 |
-
-The API also exposes JSON, NDJSON, and CSV formats for downstream tooling.
+These queries share the scan's cached resolver, so the report costs no extra lookups over discovery.
 
 ---
 
 ## Interface
 
-The SPA streams results live via SSE as each phase completes and includes:
+The single-page app streams sequenced events over SSE and renders incrementally:
 
-- **Threat Dashboard** — takeover risk count, certificates expiring within 30 days, per-source discovery breakdown, confirmed vs unverified host counts
-- **Live Discovery Table** — hosts appear in real time with source attribution badges (crt.sh, AlienVault, AXFR, NSEC, brute-force, permutation, DNS records)
-- **Attack Surface Tables** — confirmed-online and detected hosts in separate tables; high-risk ports (RDP, MySQL, MongoDB, Redis, Elasticsearch) highlighted
-- **Email Security Panel** — DMARC and SPF risk cards with full policy detail
-- **Certificate Expiry Panel** — breakdown by severity tier (CRITICAL / HIGH / MEDIUM / LOW)
-- **Software Detected Panel** — third-party services identified from TXT records
+- **Live discovery table** — hosts appear with source attribution badges as they resolve
+- **Attack surface tables** — confirmed and detected hosts, paginated at 100 rows, each row patched in place when new evidence lands (batched to one animation frame)
+- **Threat dashboard** — takeover findings, certificate expiry tiers, per-source breakdown, confirmed vs detected counts
+- **Email security, certificate and software panels**
+- **Cancel** stops the run server-side and keeps everything found so far
+- Reconnecting resumes from the last event id; a mid-scan refresh replays a snapshot rather than starting over
+
+Terminal states are distinct: `complete`, `partial`, `cancelled` and `error` are shown as themselves — a failed scan is never presented as a successful one.
 
 ---
 
-## Tech Stack
+## Outputs
 
-- **Backend** — Python / FastAPI, streaming via `queue.Queue` → SSE
-- **Recon** — `dnspython`, `requests`, `nmap`, `shodan`
-- **Intelligence Sources** — crt.sh, HackerTarget, AlienVault OTX, Wayback Machine, ipinfo.io, Shodan InternetDB
-- **Frontend** — Vanilla HTML/CSS/JS (single-file SPA), Server-Sent Events
-- **Deployment** — Docker / Railway (auto-deploys on push to `main`)
+`GET /api/scan/{id}/export?format=…` returns the same canonical result set as:
+
+| Format | Contents |
+|---|---|
+| `json` | Full payload: results, discoveries, DNS records, registration data, metrics, warnings |
+| `ndjson` | One metadata line followed by one line per host |
+| `csv` | Flattened host rows, with spreadsheet formula prefixes neutralised |
+| `html` | Standalone report with sortable tables and the full JSON embedded for re-export |
+| `txt` | Header plus the JSON payload |
+
+The browser's download buttons and the CLI's `--output` use these same formatters, so exports match regardless of where they came from.
 
 ---
 
 ## Running Locally
 
 ```bash
-# From repo root
-source .venv/Scripts/activate        # Windows Git Bash
-pip install -r webapp/requirements.txt
+python -m venv .venv
+source .venv/Scripts/activate          # Windows Git Bash; use .venv/bin/activate elsewhere
+pip install -r requirements.txt
 
-cd webapp && python main.py
-# → http://localhost:8000
+python main.py                         # → http://localhost:8000
 ```
 
-Enter a domain and click **Scan**.
+Enter a domain, pick a profile, and click **Scan**.
 
-Set `SHODAN_API_KEY` in a `.env` file for full Shodan enrichment. Without a key, Shodan InternetDB (free) is used automatically.
+### CLI
+
+The CLI drives the same engine as the web API:
+
+```bash
+python cli.py example.com --profile fast --output example_report.html
+python cli.py example.com --no-ports --no-shodan --threads 64 --json-output out.json
+```
+
+`--quick` is an alias for `--profile fast`. `Ctrl+C` cancels the scan and still writes the results collected so far.
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -t . -v
+```
+
+The suite covers scheduling behaviour (early results despite slow sources or blocked nmap, shared per-IP work, cancellation), transport limits (capped bodies, absolute deadlines, private-address and redirect policy), the HTTP API (admission, ownership, replay, exports), the CLI, and the browser event contract. No test touches the public internet.
+
+---
+
+## Configuration
+
+Every field of `Config` (see [config.py](config.py)) can be set by an uppercase environment variable or a JSON file named by `SCANNER_CONFIG` / `--config`. Values are type-checked and validated at startup; an invalid value fails the request with an explicit message instead of being silently ignored. The effective non-secret configuration is logged and sent to the browser as the first event.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `MAX_WORKERS`, `MAX_DNS_WORKERS` | 100 | DNS resolution concurrency |
+| `ENRICH_THREADS` | 64 | Host/IP enrichment concurrency |
+| `MAX_HTTP_WORKERS` | 32 | Ceiling on simultaneous outbound HTTP/TCP work |
+| `PENDING_MULTIPLIER` | 2 | Outstanding tasks per worker before submission pauses |
+| `HTTP_TIMEOUT`, `CONNECT_TIMEOUT` | 3.0 / 1.5 | Per-request read and connect budgets |
+| `HOST_TIMEOUT`, `SOURCE_TIMEOUT`, `SCAN_TIMEOUT` | 15 / 25 / 300 | Whole-operation deadlines |
+| `MAX_BODY_BYTES` | 65536 | Decoded response cap for target pages |
+| `MAX_ACTIVE_SCANS` | 1 | Concurrent scans admitted by the API |
+| `ALLOW_PRIVATE_TARGETS` | false | Permit scanning of private/loopback addresses |
+| `API_KEY` | _unset_ | When set, `X-API-Key` is required to start a scan |
+| `REQUIRE_API_KEY` | false | Refuse to start unless `API_KEY` is set (enabled in `fly.toml`; run `fly secrets set API_KEY=...`) |
+| `SHODAN_API_KEY` | _unset_ | Enables paid Shodan enrichment |
+| `ENABLE_*` | mostly true | Per-feature switches (`NMAP`, `WAYBACK`, `NSEC_WALK`, `BRUTE`, `PERMUTATIONS`, `MARKOV`, `HTTP`, `SSL`, `RDNS`, `SHODAN`, `IP_INFO`, `TCP`, `PING`, `WHOIS`, `AXFR`, `PASSIVE`, `TECH_FINGERPRINT`) |
+
+A `.env` file in the project directory is loaded automatically.
+
+### Profiles
+
+| Profile | Behaviour |
+|---|---|
+| `fast` | No nmap, no NSEC walk, no Wayback; permutations capped at 1,000 |
+| `balanced` (default) | Everything enabled at the documented budgets |
+| `deep` | Longer source (≥60s) and scan (≥900s) budgets |
+
+Profiles trade coverage for time; `fast` will find fewer names and no active port inventory.
+
+---
+
+## Architecture
+
+```
+discovery sources ─┐
+                   ├─► candidate queue ─► DNS evidence ─┬─► host work: HTTP / TLS / takeover ─┐
+zone + WHOIS ──────┘        (bounded)                   └─► unique-IP work: info / PTR /      ├─► versioned
+                                                            Shodan / TCP / nmap batches ──────┘   results ─► SSE
+```
+
+| Module | Responsibility |
+|---|---|
+| [main.py](main.py) | FastAPI surface: start, snapshot, cancel, export, replayable SSE, admission and ownership |
+| [scanner.py](scanner.py) | The one scheduler used by both the API and the CLI |
+| [recon.py](recon.py) | Network adapters: sources, DNS techniques, TLS, ports, Shodan, takeover |
+| [network.py](network.py) | HTTP client with capped bodies, pinned destination addresses and per-hop address policy |
+| [runtime.py](runtime.py) | Cancellation, deadlines, rate limits, single-flight TTL caches, shared resolver |
+| [config.py](config.py) | Typed, validated configuration and profiles |
+| [context.py](context.py) | Thread-safe result state with bounded, replayable event history |
+| [subdomain_enum.py](subdomain_enum.py) | Candidate generation, fingerprints, zone-record reporting |
+| [output.py](output.py) | Canonical exporters shared by the API, CLI and browser |
+| [cli.py](cli.py) | Command-line presentation over the same engine |
+
+**Safety boundaries.** Resolved addresses are validated before connection and again on every redirect hop, and requests connect to the validated address rather than re-resolving — non-public targets are refused unless `ALLOW_PRIVATE_TARGETS` is set. Scans carry a deadline and a cancellation token through every stage; a disconnected browser cancels its scan after a short grace period. Start requests can require an API key, and each scan is bound to the session that created it.
 
 ---
 
 ## Deployment
 
-Deployed via Docker on [Railway](https://railway.app). Any push to `main` triggers an automatic redeploy. The Dockerfile installs `nmap` in the container for port scanning.
+```bash
+docker build -t scanner .
+docker run -p 8000:8000 --env-file .env scanner
+```
+
+The image installs `nmap`, runs as a non-root user and exposes `/healthz`. A [fly.toml](fly.toml) is checked in for Fly.io; the same image runs unchanged on Railway or any container host.
+
+**Run one process.** Scan jobs, events and results live in process memory, so a second worker or replica would answer `/api/stream` from a process that never started the scan. The app refuses to start when `WEB_CONCURRENCY` is not 1. Distributing workers requires moving job ownership and events into shared storage first.
 
 ---
 
 ## Disclaimer
 
-This tool uses only passive, publicly available data sources. It does not conduct active scanning or send traffic directly to the target. Use responsibly and only against domains you own or have explicit permission to assess.
+This tool performs active checks against the target as described above. Use it responsibly and only against domains you own or have explicit written permission to assess.

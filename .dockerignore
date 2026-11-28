@@ -5,6 +5,8 @@ venv/
 .env
 *_report.*
 .git/
+.github/
+tests/
 *.md
 *.csv
 .gitignore

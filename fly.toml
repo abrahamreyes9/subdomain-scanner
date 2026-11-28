@@ -6,13 +6,37 @@ primary_region = 'syd'
 
 [build]
 
+[env]
+  # Job state is in-process. Adding workers or machines splits POST /api/scan
+  # from GET /api/stream and breaks the event stream.
+  WEB_CONCURRENCY = '1'
+  # One full scan at a time on a shared-1x/1GB machine; raise after measuring.
+  MAX_ACTIVE_SCANS = '1'
+  # The app is public: refuse to start without a key (fly secrets set API_KEY=...).
+  REQUIRE_API_KEY = 'true'
+  # Fly terminates TLS in front of the app; trust its headers so cookies are Secure.
+  FORWARDED_ALLOW_IPS = '*'
+
 [http_service]
   internal_port = 8000
   force_https = true
   auto_stop_machines = 'stop'
   auto_start_machines = true
+  # Cold starts cost the first request several seconds; set to 1 if that matters.
   min_machines_running = 0
   processes = ['app']
+
+  [http_service.concurrency]
+    type = 'requests'
+    soft_limit = 20
+    hard_limit = 40
+
+  [[http_service.checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '10s'
+    method = 'GET'
+    path = '/healthz'
 
 [[vm]]
   memory = '1gb'
